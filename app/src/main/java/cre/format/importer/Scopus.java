@@ -43,6 +43,19 @@ public class Scopus extends ImportReader  {
 
 	static Pattern sScopus_matchAuthor = Pattern.compile ("^([^,]+),([ A-Z\\-\\.]+\\.),(.*)");
 	static Pattern sScopus_matchYearTitle = Pattern.compile ("(.*?)\\((\\d{4})\\)(.*)");
+	/*
+	 * Recent Scopus exports put the year at the very end of a reference and use
+	 * "Lastname I." instead of the legacy "Lastname, I." author notation.  The
+	 * year position is used below to select the parser without changing support
+	 * for older exports.
+	 */
+	static Pattern sScopus_matchCurrentYear = Pattern.compile ("^(.*?)(?:,\\s*)?\\((\\d{4})\\)\\.?\\s*$");
+	static Pattern sScopus_matchCurrentAuthor = Pattern.compile (
+			"^([\\p{L}'\\u2019\\-]+(?:\\s+[\\p{L}'\\u2019\\-]+)*)\\s+([A-Z][A-Z.\\-]*\\.?)\\s*,\\s*(.*)$");
+	static Pattern sScopus_matchCurrentPages = Pattern.compile (
+			"^pp?\\.\\s*([A-Za-z]?[0-9]+)(?:[-\\u2013][A-Za-z]?[0-9]+)?\\.?$");
+	static Pattern sScopus_matchLegacyPubAuthor = Pattern.compile (
+			"(?:^|,\\s*)([^,]+),\\s*([A-Z][A-Z.\\-]*\\.?)");
 	static Pattern sScopus_matchDOI = Pattern.compile (".*((DOI)|(doi))\\:?=?(10\\.[^/]+/ *[^;,]+).*");
 	static Pattern sScopus_matchDOIURL = Pattern.compile (".*http://dx\\.doi\\.org/([^\\s,]+).*");
 
@@ -96,14 +109,10 @@ public class Scopus extends ImportReader  {
 		PubType_MM pub = new PubType_MM(); // .parseScopus(it, attributes, yearRange);
 		
 		pub.setPT("J"); // TODO: what is the default Publication Type? (No value in scopus!)
-				
-		// Scopus Authors: Lastname1 I1., Lastname2 I2.I2. ...
+
+		// Current Scopus: "Lastname I.; ..."; legacy Scopus: "Lastname, I., ..."
 		if ((attribute2Index.get("AUTHORS")!=null) && (line[attribute2Index.get("AUTHORS")]!=null)) {
-			for (String name: line[attribute2Index.get("AUTHORS")].split("\\., ")) {
-				name = name.replaceAll("\\.", ""); 
-				int pos = name.lastIndexOf(" ");
-				pub.addAU((pos>0) ? name.substring(0, pos) + "," + name.substring (pos) : name);
-			}
+			parsePublicationAuthors(line[attribute2Index.get("AUTHORS")], pub);
 		}
 		
 		pub.getAU().forEach (e -> pub.addAF(e));		// there are no full names in Scopus 
@@ -169,6 +178,27 @@ public class Scopus extends ImportReader  {
 		
 		return pub;
 	}
+
+	private static void parsePublicationAuthors(String authors, PubType_MM pub) {
+		if (authors.indexOf(';') >= 0 || authors.indexOf(',') < 0) {
+			// Current exports separate authors with semicolons and omit the comma
+			// between surname and initials. A single author has no separator.
+			for (String author: authors.split(";\\s*")) {
+				String name = author.trim().replaceAll("\\.$", "");
+				int pos = name.lastIndexOf(' ');
+				pub.addAU((pos > 0)
+						? name.substring(0, pos) + "," + name.substring(pos + 1).replaceAll("\\.", "")
+						: name);
+			}
+			return;
+		}
+
+		// Legacy exports use comma-separated "Lastname, I." pairs.
+		Matcher authorMatcher = sScopus_matchLegacyPubAuthor.matcher(authors);
+		while (authorMatcher.find()) {
+			pub.addAU(authorMatcher.group(1).trim() + "," + authorMatcher.group(2).replaceAll("\\.", ""));
+		}
+	}
 	
 	protected static CRType_MM parseCR (String line) {
 		
@@ -181,6 +211,28 @@ public class Scopus extends ImportReader  {
 		CRType_MM res = new CRType_MM();
 		res.setFormatType (CRType.FORMATTYPE.SCOPUS);
 		res.setCR(line);
+		res.setJ_N("");
+		res.setJ("");
+		res.setTI("");
+
+		if (isCurrentScopusReference(line)) {
+			// Current format: authors and title first; year is the final field.
+			parseCurrentCR(line, res);
+		} else {
+			// Legacy format: comma between surname/initials and year between title
+			// and journal.  Keep the established parser for old exports.
+			parseLegacyCR(line, res);
+		}
+
+		processJournalFields(res);
+		return res;
+	}
+
+	private static boolean isCurrentScopusReference(String line) {
+		return sScopus_matchCurrentYear.matcher(line).matches();
+	}
+
+	private static void parseLegacyCR(String line, CRType_MM res) {
 		
 		// parse all authors (but save first author only in AU_L, AU_F, AU; all authors go to AU_A)
 		boolean firstAuthor = true;
@@ -200,9 +252,6 @@ public class Scopus extends ImportReader  {
 		}
 		
 		// find publication year and title
-		res.setJ_N("");
-		res.setJ("");
-		res.setTI("");
 		Matcher Scopus_matchYearTitle = sScopus_matchYearTitle.matcher(line);
 		if (Scopus_matchYearTitle.matches()) {
 			if (Scopus_matchYearTitle.group(1).length() == 0) {
@@ -232,6 +281,73 @@ public class Scopus extends ImportReader  {
 			res.setJ(line.trim());
 			CRELogger.get().logDebug("Scopus journal mapping: " + line + " -> " + res.getJ_N() + "/" + res.getJ());
 		}
+	}
+
+	private static void parseCurrentCR(String line, CRType_MM res) {
+		Matcher yearMatcher = sScopus_matchCurrentYear.matcher(line);
+		if (!yearMatcher.matches()) return;
+
+		line = yearMatcher.group(1).trim();
+		try { res.setRPY(Integer.valueOf(yearMatcher.group(2))); } catch (NumberFormatException e) {}
+
+		// Consume the unambiguous "Lastname Initials," prefix from the left.
+		boolean firstAuthor = true;
+		Matcher authorMatcher = sScopus_matchCurrentAuthor.matcher(line);
+		while (authorMatcher.matches()) {
+			String lastName = authorMatcher.group(1).trim();
+			String initials = authorMatcher.group(2).trim();
+			String author = lastName + "," + initials;
+
+			if (firstAuthor) {
+				res.setAU_L(lastName);
+				res.setAU_F(initials.substring(0, 1));
+				res.setAU(author);
+				res.setAU_A(author);
+				firstAuthor = false;
+			} else {
+				res.setAU_A(res.getAU_A() + "; " + author);
+			}
+
+			line = authorMatcher.group(3).trim();
+			if (line.matches("^Et al\\.,.*")) {
+				line = line.replaceFirst("^Et al\\.,\\s*", "");
+				break;
+			}
+			authorMatcher.reset(line);
+		}
+
+		List<String> parts = Arrays.stream(line.split("\\s*,\\s*"))
+				.map(String::trim)
+				.collect(Collectors.toCollection(ArrayList::new));
+		if (parts.isEmpty()) return;
+
+		// Current Scopus fields are ordered as source, volume, issue, pages.
+		// Remove these fields from the right so commas inside a title remain in TI.
+		Matcher pageMatcher = sScopus_matchCurrentPages.matcher(parts.get(parts.size() - 1));
+		if (pageMatcher.matches()) {
+			res.setPAG(pageMatcher.group(1));
+			parts.remove(parts.size() - 1);
+		}
+
+		List<String> numericFields = new ArrayList<>();
+		while (!parts.isEmpty() && parts.get(parts.size() - 1).matches("[0-9]+")) {
+			numericFields.add(0, parts.remove(parts.size() - 1));
+		}
+		if (!numericFields.isEmpty()) res.setVOL(numericFields.get(0));
+
+		if (parts.isEmpty()) return;
+		String journal = parts.remove(parts.size() - 1);
+		res.setJ_N(journal);
+
+		List<String> journalFields = Arrays.stream(line.split("\\s*,\\s*"))
+				.map(String::trim)
+				.collect(Collectors.toList());
+		int journalIndex = parts.size();
+		res.setJ(String.join(", ", journalFields.subList(Math.max(0, journalIndex), journalFields.size())));
+		res.setTI(String.join(", ", parts));
+	}
+
+	private static void processJournalFields(CRType_MM res) {
 
 
 		// check if year available and in the given year range
@@ -249,12 +365,12 @@ public class Scopus extends ImportReader  {
 		res.setJ_S((split.length==1) ? split[0] : Arrays.stream (split).reduce("",  (x,y) -> x + ((y.length()>0) ? y.substring(0,1) : "") ));
 
 		
-		Matcher Scopus_matchDOI = sScopus_matchDOI.matcher (res.getJ().replaceAll(" ",""));
+		Matcher Scopus_matchDOI = sScopus_matchDOI.matcher (res.getCR().replaceAll(" ",""));
 		if (Scopus_matchDOI.matches()) {
 			res.setDOI(Scopus_matchDOI.group(4));
 		}
 		
-		Matcher Scopus_matchDOIURL = sScopus_matchDOIURL.matcher (res.getJ());
+		Matcher Scopus_matchDOIURL = sScopus_matchDOIURL.matcher (res.getCR());
 		if (Scopus_matchDOIURL.matches()) {
 			res.setDOI(Scopus_matchDOIURL.group(1));
 		}
@@ -265,21 +381,24 @@ public class Scopus extends ImportReader  {
 		}
 		
 		
-		for (String it: res.getJ().split (",")) {
-			
-			String s = it.trim();
-			for (Pattern p: sScopus_matchPAG) {
-				Matcher matchP = p.matcher(s.trim());
-				if (matchP.matches()) res.setPAG(matchP.group(1));
-			}
-			
-			for (Pattern p: sScopus_matchVOL) {
-				Matcher matchV = p.matcher(s.trim());
-				if (matchV.matches()) res.setVOL(matchV.group(1));
+		// Only legacy references encode volume as "17 (4)".  Current references
+		// were parsed positionally above; scanning their separate volume and issue
+		// numbers here would incorrectly overwrite the volume with the issue.
+		if (!isCurrentScopusReference(res.getCR())) {
+			for (String it: res.getJ().split (",")) {
+				String s = it.trim();
+				for (Pattern p: sScopus_matchPAG) {
+					Matcher matchP = p.matcher(s.trim());
+					if (matchP.matches()) res.setPAG(matchP.group(1));
+				}
+
+				for (Pattern p: sScopus_matchVOL) {
+					Matcher matchV = p.matcher(s.trim());
+					if (matchV.matches()) res.setVOL(matchV.group(1));
+				}
 			}
 		}
 		
-		return res;
 	}
 	
 } 
